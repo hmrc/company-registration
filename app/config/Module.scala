@@ -21,7 +21,7 @@ import com.google.inject.AbstractModule
 import com.google.inject.name.Names
 import connectors._
 import controllers.test.{TestEndpointController, TestEndpointControllerImpl}
-import jobs.{MissingIncorporationJob, RemoveStaleDocumentsJob, ScheduledJob}
+import jobs.{MissingIncorporationJob, RegistrationRetentionCleanupJob, RemoveStaleDocumentsJob, ScheduledJob}
 import repositories.{CorporationTaxRegistrationMongoRepository, Repositories, SequenceMongoRepository, ThrottleMongoRepository}
 import services._
 import services.admin.{AdminService, AdminServiceImpl}
@@ -41,10 +41,11 @@ class Module extends AbstractModule {
   private def bindJobs(): Unit = {
     bind(classOf[ScheduledJob]).annotatedWith(Names.named("missing-incorporation-job")).to(classOf[MissingIncorporationJob]).asEagerSingleton()
     bind(classOf[ScheduledJob]).annotatedWith(Names.named("remove-stale-documents-job")).to(classOf[RemoveStaleDocumentsJob]).asEagerSingleton()
+    bind(classOf[ScheduledJob]).annotatedWith(Names.named("registration-retention-cleanup-job")).to(classOf[RegistrationRetentionCleanupJob]).asEagerSingleton()
+    bind(classOf[RegistrationRetentionCleanupService]).to(classOf[RegistrationRetentionCleanupServiceImpl]).asEagerSingleton()
+    bind(classOf[RegistrationRetentionCleanupConfig]).asEagerSingleton()
     bind(classOf[AppStartupJobs]).to(classOf[AppStartupJobsImpl]).asEagerSingleton()
     bind(classOf[Startup]).asEagerSingleton()
-    bind(classOf[CreatedTimeDataCleanupConfig]).asEagerSingleton()
-    bind(classOf[MongoRemoveInvalidCreatedTimeDataOnStartUp]).asEagerSingleton()
   }
 
   private def bindConfig(): Unit = {
