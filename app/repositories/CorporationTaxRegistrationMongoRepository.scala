@@ -30,7 +30,6 @@ import org.mongodb.scala.result.UpdateResult
 import play.api.libs.json._
 import uk.gov.hmrc.mongo.MongoComponent
 import uk.gov.hmrc.mongo.play.json.{Codecs, PlayMongoRepository}
-import com.mongodb.client.result.DeleteResult
 import config.MicroserviceAppConfig
 import org.bson.{BsonType, Document}
 import org.mongodb.scala.model.Projections.include
@@ -38,9 +37,10 @@ import utils.Logging
 
 import java.time.temporal.ChronoUnit
 import java.time.{Instant, LocalDateTime, ZoneOffset}
-import java.util.concurrent.TimeUnit
+import java.util.Date
 import javax.inject.{Inject, Singleton}
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Try
 import scala.util.control.{NoStackTrace, NonFatal}
 
 class MissingCTDocument(regId: String) extends NoStackTrace
@@ -90,15 +90,6 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
           .name("LastSignedInIndex")
           .unique(false)
           .sparse(false)
-      ),
-
-      IndexModel(
-        ascending("createdTime"),
-        IndexOptions()
-
-          .name("createdTimeExpiry")
-          .expireAfter(config.createdTimeExpiryInSeconds, TimeUnit.SECONDS)
-
       )
     ),
     extraCodecs = Seq(
@@ -110,51 +101,11 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
   ) with AuthorisationResource[String] with Logging {
 
   implicit val formats: OFormat[CorporationTaxRegistration] = CorporationTaxRegistration.oFormat(CorporationTaxRegistration.format(MongoValidation, crypto))
-
-  def regIDSelector(registrationID: String): Bson = equal("registrationID", registrationID)
-
-  def transIdSelector(transactionId: String): Bson = equal("confirmationReferences.transaction-id", transactionId)
-
-  def ackRefSelector(ackRef: String): Bson = equal("confirmationReferences.acknowledgement-reference", ackRef)
-
-  def findAndUpdate(selector: Bson, modifier: Bson, fetchNewObject: Boolean): Future[Option[CorporationTaxRegistration]] =
-    collection.findOneAndUpdate(
-      selector,
-      modifier,
-      FindOneAndUpdateOptions()
-        .upsert(false)
-        .returnDocument(if (fetchNewObject) ReturnDocument.AFTER else ReturnDocument.BEFORE)
-    ).headOption()
-
-  def update(selector: Bson, key: String, value: JsValue): Future[UpdateResult] =
-    collection.updateOne(
-      selector,
-      set(key, value),
-      UpdateOptions().upsert(false)
-    ).toFuture() map {
-      case result if result.getMatchedCount > 0 => result
-      case _ => throw new NoSuchElementException()
-    }
-
-  def replace(selector: Bson, replacement: CorporationTaxRegistration): Future[UpdateResult] =
-    collection.replaceOne(
-      selector,
-      replacement,
-      ReplaceOptions().upsert(false)
-    ).toFuture()
-
-  def unsetFields(selector: Bson, fields: String*): Future[UpdateResult] =
-    collection.updateOne(
-      selector,
-      Updates.combine(fields.map(unset): _*),
-      UpdateOptions().upsert(false)
-    ).toFuture()
-
-  def findOneBySelector(selector: Bson): Future[Option[CorporationTaxRegistration]] =
-    collection.find(selector).headOption()
-
-  def findAllBySelector(selector: Bson, limit: Int = Int.MaxValue): Future[Seq[CorporationTaxRegistration]] =
-    collection.find(selector).limit(limit).toFuture()
+  private val retentionStatuses = Seq(
+    RegistrationStatus.DRAFT,
+    RegistrationStatus.REJECTED,
+    RegistrationStatus.ACKNOWLEDGED
+  )
 
   def retrieveMultipleCorporationTaxRegistration(registrationID: String): Future[Seq[CorporationTaxRegistration]] =
     findAllBySelector(regIDSelector(registrationID))
@@ -171,6 +122,13 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
       case deleted if deleted.getMatchedCount > 0 => true
       case _ => throw new Exception(s"[deleteGroupsBlock] no Delete occurred Document was not found for regId: $registrationID")
     }
+
+  def unsetFields(selector: Bson, fields: String*): Future[UpdateResult] =
+    collection.updateOne(
+      selector,
+      Updates.combine(fields.map(unset): _*),
+      UpdateOptions().upsert(false)
+    ).toFuture()
 
   def updateGroups(registrationID: String, groups: Groups): Future[Groups] = {
     val json = Json.toJson(groups)(Groups.formats(MongoValidation, crypto))
@@ -189,6 +147,8 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
 
   def updateCTRecordWithAcknowledgments(ackRef: String, ctRecord: CorporationTaxRegistration): Future[UpdateResult] =
     collection.replaceOne(ackRefSelector(ackRef), ctRecord, ReplaceOptions().upsert(false)).toFuture()
+
+  def ackRefSelector(ackRef: String): Bson = equal("confirmationReferences.acknowledgement-reference", ackRef)
 
   def updateTransactionId(updateFrom: String, updateTo: String): Future[String] = {
     update(
@@ -209,16 +169,10 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
     }
   }
 
+  def transIdSelector(transactionId: String): Bson = equal("confirmationReferences.transaction-id", transactionId)
+
   def createCorporationTaxRegistration(ctReg: CorporationTaxRegistration): Future[CorporationTaxRegistration] =
     collection.insertOne(ctReg).toFuture().map(_ => ctReg)
-
-  def getExistingRegistration(registrationID: String): Future[CorporationTaxRegistration] =
-    findOneBySelector(regIDSelector(registrationID)).map {
-      _.getOrElse {
-        logger.warn(s"[getExistingRegistration] No Document Found for RegId: $registrationID")
-        throw new MissingCTDocument(registrationID)
-      }
-    }
 
   def updateCompanyDetails(registrationID: String, companyDetails: CompanyDetails): Future[Option[CompanyDetails]] =
     OptionT(findOneBySelector(regIDSelector(registrationID))).semiflatMap { data =>
@@ -235,6 +189,13 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
     OptionT(findOneBySelector(regIDSelector(registrationID))).semiflatMap { data =>
       replace(regIDSelector(registrationID), data.copy(accountingDetails = Some(accountingDetails))).map(_ => accountingDetails)
     }.value
+
+  def replace(selector: Bson, replacement: CorporationTaxRegistration): Future[UpdateResult] =
+    collection.replaceOne(
+      selector,
+      replacement,
+      ReplaceOptions().upsert(false)
+    ).toFuture()
 
   def retrieveTradingDetails(registrationID: String): Future[Option[TradingDetails]] =
     OptionT(findOneBySelector(regIDSelector(registrationID))).subflatMap(_.tradingDetails).value
@@ -320,6 +281,14 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
   def getInternalId(id: String): Future[(String, String)] =
     getExistingRegistration(id).map { c => c.registrationID -> c.internalId }
 
+  def getExistingRegistration(registrationID: String): Future[CorporationTaxRegistration] =
+    findOneBySelector(regIDSelector(registrationID)).map {
+      _.getOrElse {
+        logger.warn(s"[getExistingRegistration] No Document Found for RegId: $registrationID")
+        throw new MissingCTDocument(registrationID)
+      }
+    }
+
   def removeTaxRegistrationById(registrationId: String): Future[Boolean] =
     collection.deleteOne(regIDSelector(registrationId)).toFuture() map {
       case res if res.getDeletedCount > 0 => true
@@ -341,6 +310,11 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
 
   def retrieveLanguage(registrationId: String): Future[Option[Language]] =
     OptionT(findOneBySelector(regIDSelector(registrationId))).subflatMap(ct => Some(Language(ct.language))).value
+
+  def regIDSelector(registrationID: String): Bson = equal("registrationID", registrationID)
+
+  def findOneBySelector(selector: Bson): Future[Option[CorporationTaxRegistration]] =
+    collection.find(selector).headOption()
 
   def updateRegistrationProgress(regId: String, progress: String): Future[Option[String]] =
     OptionT(findOneBySelector(regIDSelector(regId))).semiflatMap { registration =>
@@ -393,6 +367,9 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
       lte("heldTimestamp", Instant.now().minus(7, ChronoUnit.DAYS).toEpochMilli)
     ))
 
+  def findAllBySelector(selector: Bson, limit: Int = Int.MaxValue): Future[Seq[CorporationTaxRegistration]] =
+    collection.find(selector).limit(limit).toFuture()
+
   def retrieveLockedRegIDs(): Future[Seq[String]] =
     findAllBySelector(equal("status", RegistrationStatus.LOCKED)).map {
       _.map(_.registrationID)
@@ -425,6 +402,15 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
     findAndUpdate(selector, modifier, fetchNewObject = false)
   }
 
+  def findAndUpdate(selector: Bson, modifier: Bson, fetchNewObject: Boolean): Future[Option[CorporationTaxRegistration]] =
+    collection.findOneAndUpdate(
+      selector,
+      modifier,
+      FindOneAndUpdateOptions()
+        .upsert(false)
+        .returnDocument(if (fetchNewObject) ReturnDocument.AFTER else ReturnDocument.BEFORE)
+    ).headOption()
+
   def storeSessionIdentifiers(regId: String, sessionId: String, credId: String): Future[Boolean] = {
     val json = Json.toJson(
       SessionIds(sessionId.format(crypto), credId))(SessionIds.format(crypto)
@@ -433,6 +419,16 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
       _.getModifiedCount == 1
     }
   }
+
+  def update(selector: Bson, key: String, value: JsValue): Future[UpdateResult] =
+    collection.updateOne(
+      selector,
+      set(key, value),
+      UpdateOptions().upsert(false)
+    ).toFuture() map {
+      case result if result.getMatchedCount > 0 => result
+      case _ => throw new NoSuchElementException()
+    }
 
   def retrieveSessionIdentifiers(regId: String): Future[Option[SessionIds]] = {
     for {
@@ -470,103 +466,184 @@ class CorporationTaxRegistrationMongoRepository @Inject()(val mongo: MongoCompon
       .map(_.flatten)
   }
 
-  private def staleLegacyCreatedTimeFilter: Bson = {
-    val cutoff = Instant.now()
-      .minusSeconds(config.createdTimeExpiryInSeconds).toEpochMilli
+  def cleanupInactiveRegistrations(
+                                    cutoff: Instant,
+                                    deletionLimit: Int,
+                                    batchSize: Int,
+                                    dryRun: Boolean
+                                  ): Future[Long] = {
+    require(deletionLimit > 0, "deletionLimit must be positive")
+    require(batchSize > 0, "batchSize must be positive")
 
-    Filters.and(
-      Filters.`type`("createdTime", BsonType.INT64),
-      Filters.lt("createdTime", cutoff)
-    )
-  }
+    val dateOrLongFilter = staleDateOrLongFilter(cutoff)
 
-  private def errorMessage(e: Throwable, allOrN: String): String =
-    s"[MongoRemoveInvalidCreatedTimeData][delete${allOrN}StaleLegacyCreatedTimeData] " +
-      s"Deletion of stale legacy 'createdTime' data failed. Error: $e"
-
-  def deleteNStaleLegacyCreatedTimeData(nLimitForDeletion: Int): Future[DeleteResult] =
-    if (nLimitForDeletion <= 0) {
-      Future.successful(DeleteResult.acknowledged(0))
+    if (dryRun) {
+      for {
+        dateOrLongCount <- collection.countDocuments(dateOrLongFilter).toFuture()
+        stringCount <- countEligibleStringTimestamps(cutoff, batchSize)
+      } yield dateOrLongCount + stringCount
     } else {
-      val batchSize = 10000
-      logger.warn(s"[MongoRemoveInvalidCreatedTimeData] Starting limited cleanup. " +
-        s"Configured limit: $nLimitForDeletion, batch size: $batchSize")
-
-      def withFailureLogging[A](phase: String, batch: Int, total: Long)(operation: => Future[A]): Future[A] =
-        Future.unit.flatMap(_ => operation).recoverWith { case NonFatal(e) =>
-          logger.error(s"[MongoRemoveInvalidCreatedTimeData] $phase failed in batch $batch. " +
-            s"Total deleted: $total, configured limit: $nLimitForDeletion", e)
-          Future.failed(e)
-        }
-
-      def processBatch(filter: Bson, batch: Int, total: Long): Future[Option[Long]] = {
-        val nextLimit = math.min(batchSize.toLong, nLimitForDeletion.toLong - total).toInt
-        withFailureLogging("Mongo query", batch, total) {
+      def deleteDateOrLongBatches(batch: Int, total: Long): Future[Long] =
+        if (total >= deletionLimit) Future.successful(total)
+        else {
+          val batchLimit = math.min(batchSize.toLong, deletionLimit.toLong - total).toInt
           collection
             .withDocumentClass[Document]()
-            .find(filter)
+            .find(dateOrLongFilter)
             .projection(include("_id"))
-            .limit(nextLimit)
+            .limit(batchLimit)
             .toFuture()
-        }.flatMap { documents =>
-          withFailureLogging("ID extraction", batch, total) {
-            Future {
-              documents.map { document =>
-                val id = document.getObjectId("_id")
-                require(id != null, "Selected document has no ObjectId _id")
-                id
+            .flatMap { documents =>
+              if (documents.isEmpty) Future.successful(total)
+              else {
+                val ids = documents.map(_.get("_id").asInstanceOf[AnyRef])
+                deleteInactiveRegistrationIds(ids, cutoff).flatMap { deleted =>
+                  val cumulative = total + deleted
+                  logger.info(
+                    s"[registrationRetentionCleanup] Batch $batch selected ${ids.size}, " +
+                      s"deleted $deleted; total $cumulative/$deletionLimit"
+                  )
+                  if (deleted == 0) {
+                    logger.warn(s"[registrationRetentionCleanup] Stopping after no deletion progress in batch $batch")
+                    Future.successful(total)
+                  } else deleteDateOrLongBatches(batch + 1, cumulative)
+                }
               }
             }
-          }.flatMap { ids =>
-            if (ids.isEmpty) {
-              logger.warn(s"[MongoRemoveInvalidCreatedTimeData] No more stale legacy documents found. Total deleted: $total")
-              Future.successful(None)
-            } else {
-              withFailureLogging("Mongo delete", batch, total) {
-                collection.deleteMany(Filters.and(Filters.in("_id", ids: _*), filter)).toFuture()
-              }.map { result =>
-                val cumulative = total + result.getDeletedCount
-                logger.warn(s"[MongoRemoveInvalidCreatedTimeData] Batch $batch selected ${ids.size}, " +
-                  s"deleted ${result.getDeletedCount} stale documents. Total deleted: $cumulative / $nLimitForDeletion")
-                Some(cumulative)
+        }
+
+      def deleteStringBatches(
+                               afterId: Option[AnyRef],
+                               batch: Int,
+                               total: Long
+                             ): Future[Long] =
+        if (total >= deletionLimit) Future.successful(total)
+        else {
+          val remaining = deletionLimit - total.toInt
+          collection
+            .withDocumentClass[Document]()
+            .find(stringTimestampFilter(afterId))
+            .sort(Sorts.ascending("_id"))
+            .projection(include("_id", "status", "lastSignedIn"))
+            .limit(batchSize)
+            .toFuture()
+            .flatMap { documents =>
+              if (documents.isEmpty) Future.successful(total)
+              else {
+                val eligible = documents.filter { document =>
+                  timestamp(document.get("lastSignedIn").asInstanceOf[AnyRef]).exists(_.isBefore(cutoff))
+                }.take(remaining)
+                deleteStringTimestampBatch(eligible, cutoff).flatMap { deleted =>
+                  val cumulative = total + deleted
+                  logger.info(
+                    s"[registrationRetentionCleanup] String timestamp batch $batch scanned ${documents.size}, " +
+                      s"deleted $deleted; total $cumulative/$deletionLimit"
+                  )
+                  if (eligible.nonEmpty && deleted == 0) {
+                    logger.warn(
+                      s"[registrationRetentionCleanup] Stopping after no deletion progress in string timestamp batch $batch"
+                    )
+                    Future.successful(total)
+                  } else if (cumulative >= deletionLimit) Future.successful(cumulative)
+                  else deleteStringBatches(
+                    Some(documents.last.get("_id").asInstanceOf[AnyRef]),
+                    batch + 1,
+                    cumulative
+                  )
+                }
               }
             }
-          }
-        }
-      }
-
-      def processBatches(filter: Bson, batch: Int, total: Long): Future[Long] =
-        if (total >= nLimitForDeletion) {
-          Future.successful(total)
-        } else {
-          processBatch(filter, batch, total).flatMap {
-            case Some(cumulative) => processBatches(filter, batch + 1, cumulative)
-            case None => Future.successful(total)
-          }
         }
 
-      withFailureLogging("Cleanup setup", 1, 0L) {
-        Future(staleLegacyCreatedTimeFilter)
-      }.flatMap(filter => processBatches(filter, 1, 0L)).map { total =>
-        logger.warn(s"[MongoRemoveInvalidCreatedTimeData] Cleanup completed. " +
-          s"Total deleted: $total, configured limit: $nLimitForDeletion")
-        DeleteResult.acknowledged(total)
+      deleteDateOrLongBatches(1, 0L).flatMap { dateOrLongDeleted =>
+        if (dateOrLongDeleted >= deletionLimit) Future.successful(dateOrLongDeleted)
+        else deleteStringBatches(None, 1, dateOrLongDeleted)
       }
     }
+  }
 
-  def deleteAllStaleLegacyCreatedTimeData(): Future[Long] =
-    collection
-      .deleteMany(staleLegacyCreatedTimeFilter)
-      .toFuture()
-      .map { result =>
-        logger.warn(
-          "[MongoRemoveInvalidCreatedTimeData][deleteAllStaleLegacyCreatedTimeData] " +
-            s"Total DELETED stale documents: ${result.getDeletedCount}"
+  def deleteInactiveRegistrationIds(ids: Seq[AnyRef], cutoff: Instant): Future[Long] =
+    if (ids.isEmpty) Future.successful(0L)
+    else
+      collection
+        .deleteMany(Filters.and(staleDateOrLongFilter(cutoff), Filters.in("_id", ids: _*)))
+        .toFuture()
+        .map(_.getDeletedCount)
+
+  private def staleDateOrLongFilter(cutoff: Instant): Bson =
+    Filters.and(
+      statusFilter,
+      Filters.or(
+        Filters.and(
+          Filters.`type`("lastSignedIn", BsonType.DATE_TIME),
+          Filters.lt("lastSignedIn", Date.from(cutoff))
+        ),
+        Filters.and(
+          Filters.`type`("lastSignedIn", BsonType.INT64),
+          Filters.lt("lastSignedIn", Long.box(cutoff.toEpochMilli))
         )
-        result.getDeletedCount
+      )
+    )
+
+  private def countEligibleStringTimestamps(cutoff: Instant, batchSize: Int): Future[Long] = {
+    def scan(afterId: Option[AnyRef], total: Long): Future[Long] =
+      collection
+        .withDocumentClass[Document]()
+        .find(stringTimestampFilter(afterId))
+        .sort(Sorts.ascending("_id"))
+        .projection(include("_id", "lastSignedIn"))
+        .limit(batchSize)
+        .toFuture()
+        .flatMap { documents =>
+          if (documents.isEmpty) Future.successful(total)
+          else {
+            val eligible = documents.count { document =>
+              timestamp(document.get("lastSignedIn").asInstanceOf[AnyRef]).exists(_.isBefore(cutoff))
+            }
+            scan(Some(documents.last.get("_id").asInstanceOf[AnyRef]), total + eligible)
+          }
+        }
+
+    scan(None, 0L)
+  }
+
+  private def stringTimestampFilter(afterId: Option[AnyRef]): Bson =
+    Filters.and(
+      statusFilter,
+      Filters.`type`("lastSignedIn", BsonType.STRING),
+      afterId.map(id => Filters.gt("_id", id)).getOrElse(Filters.exists("_id", exists = true))
+    )
+
+  private def statusFilter: Bson = Filters.in("status", retentionStatuses: _*)
+
+  private def timestamp(value: AnyRef): Option[Instant] = value match {
+    case date: Date => Some(date.toInstant)
+    case millis: java.lang.Long => Try(Instant.ofEpochMilli(millis.longValue())).toOption
+    case isoInstant: String => Try(Instant.parse(isoInstant)).toOption
+    case _ => None
+  }
+
+  private def deleteStringTimestampBatch(
+                                          documents: Seq[Document],
+                                          cutoff: Instant
+                                        ): Future[Long] = {
+    val eligible = documents.filter { document =>
+      timestamp(document.get("lastSignedIn").asInstanceOf[AnyRef]).exists(_.isBefore(cutoff))
+    }
+
+    if (eligible.isEmpty) Future.successful(0L)
+    else {
+      val unchangedEligibleDocuments = eligible.map { document =>
+        Filters.and(
+          Filters.equal("_id", document.get("_id")),
+          Filters.equal("status", document.getString("status")),
+          Filters.equal("lastSignedIn", document.get("lastSignedIn"))
+        )
       }
-      .recover { case e: Throwable =>
-        logger.error(errorMessage(e, "All"))
-        0L
-      }
+      collection
+        .deleteMany(Filters.or(unchangedEligibleDocuments: _*))
+        .toFuture()
+        .map(_.getDeletedCount)
+    }
+  }
 }

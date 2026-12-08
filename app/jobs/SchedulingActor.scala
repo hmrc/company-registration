@@ -44,5 +44,7 @@ object SchedulingActor {
 
   case class MissingIncorporation(service: CorporationTaxRegistrationService) extends ScheduledMessage[Either[String, LockResponse]]
 
+  case class RegistrationRetentionCleanup(service: RegistrationRetentionCleanupService) extends ScheduledMessage[Either[Long, LockResponse]]
+
   def props: Props = Props[SchedulingActor]()
 }

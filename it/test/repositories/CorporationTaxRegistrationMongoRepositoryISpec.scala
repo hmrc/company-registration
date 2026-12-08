@@ -1,5 +1,5 @@
 /*
- * Copyright 2024 HM Revenue & Customs
+ * Copyright 2026 HM Revenue & Customs
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import models.validation.MongoValidation
 import org.mongodb.scala.bson.conversions.Bson
 import org.mongodb.scala.model.Filters
 import org.mongodb.scala.model.Projections
+import org.mongodb.scala.model.Updates
 import org.mongodb.scala.result.{InsertOneResult, UpdateResult}
 import org.scalatest.Assertion
 import play.api.Application
@@ -37,12 +38,12 @@ import test.fixtures.CorporationTaxRegistrationFixture.ctRegistrationJson
 import test.itutil.ItTestConstants.CorporationTaxRegistration.corpTaxRegModel
 import test.itutil.ItTestConstants.TakeoverDetails.{testTakeoverDetails, testTakeoverDetailsModel}
 import test.itutil.{IntegrationSpecBase, MongoIntegrationSpec}
-import org.bson.{BsonType, Document}
+import org.bson.Document
 import utils.LogCapturingHelper
 
 import java.time.temporal.ChronoUnit
 import java.time.{Instant, LocalDate, LocalDateTime, ZoneOffset}
-import java.util.{Date, UUID}
+import java.util.UUID
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.Future
 
@@ -53,7 +54,7 @@ class CorporationTaxRegistrationMongoRepositoryISpec
     "schedules.missing-incorporation-job.enabled" -> "false",
     "schedules.metrics-job.enabled" -> "false",
     "schedules.remove-stale-documents-job.enabled" -> "false",
-    "features.created-time-expiry" -> "180 days"
+    "schedules.registration-retention-cleanup-job.enabled" -> "false"
   )
   override implicit lazy val app: Application = new GuiceApplicationBuilder()
     .configure(additionalConfiguration)
@@ -987,7 +988,7 @@ class CorporationTaxRegistrationMongoRepositoryISpec
           Some("ZZ1 1ZZ"),
           None
         ))),
-        Some(GroupUTR(Some("1234567890")))
+        groupUTR = Some(GroupUTR(Some("1234567890")))
       ))
     )
 
@@ -1767,177 +1768,171 @@ class CorporationTaxRegistrationMongoRepositoryISpec
       }
     }
   }
-
-  "createdTime index and legacy cleanup" must {
-    "create a TTL index on createdTime for 180 days" in new Setup {
-      val indexDocs = await(repository.collection.withDocumentClass[Document]().listIndexes().toFuture())
-      val maybeTtl = indexDocs.find(_.getString("name") == "createdTimeExpiry")
-
-      maybeTtl mustBe defined
-      val ttl = maybeTtl.get
-        .get("expireAfterSeconds")
-        .get
-        .asNumber()
-        .longValue()
-
-      ttl mustBe 180L * 24 * 60 * 60
+  "registration retention cleanup" must {
+    "remove the createdTime TTL index and preserve LastSignedInIndex" in new Setup {
+      val indexes = await(repository.collection.withDocumentClass[Document]().listIndexes().toFuture())
+      val indexNames = indexes.map(_.getString("name")).toSet
+      indexes.exists(_.getString("name") == "createdTimeExpiry") mustBe false
+      indexes.exists(_.getString("name") == "LastSignedInIndex") mustBe true
+      indexNames must contain allOf ("RegIdIndex", "AckRefIndex", "TransIdIndex", "StatusHeldTimeIndex")
     }
 
     "persist createdTime as BSON DateTime for new documents" in new Setup {
       val regId = UUID.randomUUID().toString
       val createdTs = Instant.now().truncatedTo(ChronoUnit.MILLIS)
-
-      val doc = newCTDoc.copy(registrationID = regId, createdTime = createdTs, lastSignedIn = createdTs)
-      insert(doc)
-
-      val rawDoc = await(
-        repository.collection
-          .withDocumentClass[Document]()
-          .find(Filters.equal("registrationID", regId))
-          .projection(Projections.include("createdTime"))
-          .first()
-          .toFutureOption()
-      )
-
-      rawDoc mustBe defined
-      rawDoc.get.getDate("createdTime").toInstant mustBe createdTs
+      insert(newCTDoc.copy(registrationID = regId, createdTime = createdTs, lastSignedIn = createdTs))
+      val rawDoc = await(repository.collection.withDocumentClass[Document]()
+        .find(Filters.equal("registrationID", regId))
+        .projection(Projections.include("createdTime"))
+        .first()
+        .toFuture())
+      rawDoc.getDate("createdTime").toInstant mustBe createdTs
     }
-
-    "read legacy createdTime stored as NumberLong" in new Setup {
+    "continue reading legacy createdTime values stored as NumberLong" in new Setup {
       val regId = UUID.randomUUID().toString
       val createdTs = Instant.now().minus(200, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS)
-
-      val legacyRaw = ctRegistrationJson(
-        regId = regId,
-        createdTime = createdTs.toEpochMilli
-      )
-
-      repository.insertRaw(legacyRaw)
-
+      repository.insertRaw(ctRegistrationJson(regId = regId, createdTime = createdTs.toEpochMilli))
       val fetched = await(repository.findOneBySelector(repository.regIDSelector(regId)))
-      fetched mustBe defined
-      fetched.get.createdTime mustBe createdTs
+      fetched.map(_.createdTime) mustBe Some(createdTs)
     }
+    "delete only stale Draft, Rejected and Acknowledged registrations" in new Setup {
+      val cutoff = Instant.now().minus(180, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS)
+      val stale = cutoff.minusMillis(1)
+      val statuses = Seq("draft", "rejected", "acknowledged", "held", "locked", "submitted", "unknown")
 
-    "delete only stale legacy INT64 createdTime records up to N limit" in new Setup {
-      val staleTs = Instant.now().minus(181, ChronoUnit.DAYS).toEpochMilli
-      val freshTs = Instant.now().minus(10, ChronoUnit.DAYS).toEpochMilli
-
-      val staleLegacy1 = ctRegistrationJson(regId = UUID.randomUUID().toString, createdTime = staleTs)
-      val staleLegacy2 = ctRegistrationJson(regId = UUID.randomUUID().toString, createdTime = staleTs)
-      val freshLegacy = ctRegistrationJson(regId = UUID.randomUUID().toString, createdTime = freshTs)
-
-      repository.insertRaw(staleLegacy1)
-      repository.insertRaw(staleLegacy2)
-      repository.insertRaw(freshLegacy)
-
-      insert(newCTDoc.copy(registrationID = UUID.randomUUID().toString, createdTime = Instant.now().minus(181, ChronoUnit.DAYS)))
-
-      await(repository.deleteNStaleLegacyCreatedTimeData(1)).getDeletedCount mustBe 1L
-
-      val staleLegacyCountAfter = await(
-        repository.collection
-          .withDocumentClass[Document]()
-          .countDocuments(
-            Filters.and(
-              Filters.`type`("createdTime", BsonType.INT64),
-              Filters.lt("createdTime", staleTs + 1)
-            )
-          ).toFuture()
-      )
-
-      staleLegacyCountAfter mustBe 1L
-    }
-
-    "not delete anything when deleteNStaleLegacyCreatedTimeData limit is <= 0" in new Setup {
-      val staleTs = Instant.now().minus(181, ChronoUnit.DAYS).toEpochMilli
-      repository.insertRaw(ctRegistrationJson(regId = UUID.randomUUID().toString, createdTime = staleTs))
-
-      await(repository.deleteNStaleLegacyCreatedTimeData(0)).getDeletedCount mustBe 0L
-      await(repository.deleteNStaleLegacyCreatedTimeData(-1)).getDeletedCount mustBe 0L
-      count mustBe 1
-    }
-
-    "process sequential batches up to the overall limit and retain non-target records" in new Setup {
-      val staleTs = Instant.now().minus(181, ChronoUnit.DAYS).toEpochMilli
-      val freshTs = Instant.now().minus(10, ChronoUnit.DAYS).toEpochMilli
-      val documents = (1 to 15003).map { _ =>
-        new Document("createdTime", java.lang.Long.valueOf(staleTs))
-      } ++ Seq(
-        new Document("createdTime", java.lang.Long.valueOf(freshTs)),
-        new Document("createdTime", Date.from(Instant.now()))
-      )
-      await(repository.collection.withDocumentClass[Document]().insertMany(documents).toFuture())
-
-      withCaptureOfLoggingFrom(repository.logger) { logs =>
-        await(repository.deleteNStaleLegacyCreatedTimeData(15001)).getDeletedCount mustBe 15001L
-        logs.exists(_.getFormattedMessage.contains("Batch 1 selected 10000, deleted 10000")) mustBe true
-        logs.exists(_.getFormattedMessage.contains("Batch 2 selected 5001, deleted 5001")) mustBe true
-        logs.exists(_.getFormattedMessage.contains("Total deleted: 15001 / 15001")) mustBe true
+      statuses.foreach { status =>
+        repository.insertRaw(ctRegistrationJson(
+          regId = UUID.randomUUID().toString,
+          status = status,
+          createdTime = Instant.EPOCH.toEpochMilli,
+          lastSignedIn = stale.toEpochMilli
+        ))
       }
-      count mustBe 4
-      await(repository.deleteNStaleLegacyCreatedTimeData(100)).getDeletedCount mustBe 2L
-      await(repository.deleteNStaleLegacyCreatedTimeData(100)).getDeletedCount mustBe 0L
-      count mustBe 2
-      val remaining = await(repository.collection.withDocumentClass[Document]().find().toFuture())
-      remaining.exists(_.get("createdTime") == java.lang.Long.valueOf(freshTs)) mustBe true
-      remaining.exists(_.get("createdTime").isInstanceOf[Date]) mustBe true
-    }
 
-    "log and propagate an invalid selected ID" in new Setup {
-      val staleTs = Instant.now().minus(181, ChronoUnit.DAYS).toEpochMilli
       await(repository.collection.withDocumentClass[Document]()
-        .insertOne(new Document("_id", "not-an-object-id").append("createdTime", java.lang.Long.valueOf(staleTs)))
+        .insertOne(new Document("lastSignedIn", stale.toEpochMilli))
         .toFuture())
 
-      withCaptureOfLoggingFrom(repository.logger) { logs =>
-        intercept[ClassCastException] {
-          await(repository.deleteNStaleLegacyCreatedTimeData(1))
-        }
-        logs.count(_.getFormattedMessage.contains("ID extraction failed in batch 1")) mustBe 1
-        logs.exists(_.getFormattedMessage.contains("Batch processing failed in batch 1")) mustBe false
-      }
-      count mustBe 1
+      await(repository.cleanupInactiveRegistrations(
+        cutoff,
+        deletionLimit = 100,
+        batchSize = 2,
+        dryRun = false
+      )) mustBe 3L
+      count mustBe 5
     }
-
-    "delete all stale legacy INT64 records in batches and keep non-target records" in new Setup {
-      val staleTs = Instant.now().minus(181, ChronoUnit.DAYS).toEpochMilli
-      val freshTs = Instant.now().minus(5, ChronoUnit.DAYS).toEpochMilli
-      val freshRegId = UUID.randomUUID().toString
-
-      (1 to 25).foreach { _ =>
-        repository.insertRaw(ctRegistrationJson(regId = UUID.randomUUID().toString, createdTime = staleTs))
+    "retain registrations exactly at the cutoff and recently active registrations regardless of createdTime" in new Setup {
+      val cutoff = Instant.now().minus(180, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS)
+      val oldCreatedTime = Instant.EPOCH.toEpochMilli
+      repository.insertRaw(ctRegistrationJson(
+        regId = "at-cutoff",
+        createdTime = oldCreatedTime,
+        lastSignedIn = cutoff.toEpochMilli
+      ))
+      repository.insertRaw(ctRegistrationJson(
+        regId = "recent-activity",
+        createdTime = oldCreatedTime,
+        lastSignedIn = cutoff.plusMillis(1).toEpochMilli
+      ))
+      insert(newCTDoc.copy(registrationID = "date-at-cutoff", lastSignedIn = cutoff))
+      repository.insertRaw(ctRegistrationJson(
+        regId = "iso-at-cutoff",
+        lastSignedIn = cutoff.toEpochMilli
+      ).deepMerge(Json.obj("lastSignedIn" -> JsString(cutoff.toString))))
+      await(repository.cleanupInactiveRegistrations(cutoff, deletionLimit = 10, batchSize = 2, dryRun = false)) mustBe 0L
+      count mustBe 4
+    }
+    "support BSON Date, legacy INT64 and valid ISO Instant lastSignedIn values" in new Setup {
+      val cutoff = Instant.now().minus(180, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS)
+      val stale = cutoff.minusSeconds(1).truncatedTo(ChronoUnit.MILLIS)
+      val dateRegId = UUID.randomUUID().toString
+      insert(newCTDoc.copy(
+        registrationID = dateRegId,
+        status = RegistrationStatus.DRAFT,
+        createdTime = Instant.now(),
+        lastSignedIn = stale
+      ))
+      repository.insertRaw(ctRegistrationJson(
+        regId = UUID.randomUUID().toString,
+        status = RegistrationStatus.REJECTED,
+        lastSignedIn = stale.toEpochMilli
+      ).deepMerge(Json.obj("lastSignedIn" -> JsString(stale.toString))))
+      repository.insertRaw(ctRegistrationJson(
+        regId = UUID.randomUUID().toString,
+        status = RegistrationStatus.ACKNOWLEDGED,
+        lastSignedIn = stale.toEpochMilli
+      ))
+      val raw = await(repository.collection.withDocumentClass[Document]()
+        .find(Filters.equal("registrationID", dateRegId))
+        .projection(Projections.include("lastSignedIn"))
+        .first()
+        .toFuture())
+      raw.get("lastSignedIn") mustBe a[java.util.Date]
+      await(repository.cleanupInactiveRegistrations(cutoff, deletionLimit = 10, batchSize = 2, dryRun = false)) mustBe 3L
+      count mustBe 0
+    }
+    "retain missing, invalid and unsupported lastSignedIn values and unknown or missing statuses" in new Setup {
+      val cutoff = Instant.now().minus(180, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS)
+      val oldMillis = cutoff.minusSeconds(1).toEpochMilli
+      val documents = Seq(
+        new Document("status", "draft"),
+        new Document("status", "draft").append("lastSignedIn", "not-a-timestamp"),
+        new Document("status", "draft").append("lastSignedIn", java.lang.Double.valueOf(oldMillis.toDouble)),
+        new Document("status", "other").append("lastSignedIn", java.lang.Long.valueOf(oldMillis)),
+        new Document("lastSignedIn", java.lang.Long.valueOf(oldMillis))
+      )
+      await(repository.collection.withDocumentClass[Document]().insertMany(documents).toFuture())
+      await(repository.cleanupInactiveRegistrations(cutoff, deletionLimit = 10, batchSize = 2, dryRun = false)) mustBe 0L
+      count mustBe documents.size
+    }
+    "respect dry-run mode, batch size and the overall deletion limit" in new Setup {
+      val cutoff = Instant.now().minus(180, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS)
+      val staleMillis = cutoff.minusSeconds(1).toEpochMilli
+      val docs = (1 to 5).map(_ => new Document("status", "draft").append("lastSignedIn", java.lang.Long.valueOf(staleMillis)))
+      await(repository.collection.withDocumentClass[Document]().insertMany(docs).toFuture())
+      await(repository.cleanupInactiveRegistrations(cutoff, deletionLimit = 3, batchSize = 2, dryRun = true)) mustBe 5L
+      count mustBe 5
+      withCaptureOfLoggingFrom(repository.logger) { logs =>
+        await(repository.cleanupInactiveRegistrations(cutoff, deletionLimit = 3, batchSize = 2, dryRun = false)) mustBe 3L
+        logs.exists(_.getFormattedMessage.contains("Batch 1 selected 2, deleted 2")) mustBe true
+        logs.exists(_.getFormattedMessage.contains("Batch 2 selected 1, deleted 1")) mustBe true
       }
-
-      repository.insertRaw(ctRegistrationJson(regId = freshRegId, createdTime = freshTs))
-
-      val totalDeleted = await(repository.deleteAllStaleLegacyCreatedTimeData())
-      totalDeleted mustBe 25L
-
-      val remainingStaleLegacy = await(
-        repository.collection
-          .withDocumentClass[Document]()
-          .countDocuments(
-            Filters.and(
-              Filters.`type`("createdTime", BsonType.INT64),
-              Filters.lt("createdTime", Instant.now().minus(180, ChronoUnit.DAYS).toEpochMilli)
-            )
-          ).toFuture()
-      )
-
-      remainingStaleLegacy mustBe 0L
-
-      val remainingFreshLegacy = await(
-        repository.collection
-          .withDocumentClass[Document]()
-          .countDocuments(
-            Filters.and(
-              Filters.equal("registrationID", freshRegId),
-            )
-          ).toFuture()
-      )
-
-      remainingFreshLegacy mustBe 1L
+      count mustBe 2
+    }
+    "recheck status and lastSignedIn in the deletion predicate" in new Setup {
+      val cutoff = Instant.now().minus(180, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS)
+      val oldMillis = cutoff.minusSeconds(1).toEpochMilli
+      val id = new org.bson.types.ObjectId()
+      await(repository.collection.withDocumentClass[Document]().insertOne(
+        new Document("_id", id).append("status", "draft").append("lastSignedIn", java.lang.Long.valueOf(oldMillis))
+      ).toFuture())
+      await(repository.deleteInactiveRegistrationIds(Seq(id), cutoff)) mustBe 1L
+      count mustBe 0
+      val changedStatusId = new org.bson.types.ObjectId()
+      await(repository.collection.withDocumentClass[Document]().insertOne(
+        new Document("_id", changedStatusId).append("status", "draft").append("lastSignedIn", java.lang.Long.valueOf(oldMillis))
+      ).toFuture())
+      await(repository.collection.withDocumentClass[Document]().updateOne(
+        Filters.equal("_id", changedStatusId),
+        Updates.set("status", "submitted")
+      ).toFuture())
+      await(repository.deleteInactiveRegistrationIds(Seq(changedStatusId), cutoff)) mustBe 0L
+      val changedActivityId = new org.bson.types.ObjectId()
+      await(repository.collection.withDocumentClass[Document]().insertOne(
+        new Document("_id", changedActivityId).append("status", "draft").append("lastSignedIn", java.lang.Long.valueOf(oldMillis))
+      ).toFuture())
+      await(repository.collection.withDocumentClass[Document]().updateOne(
+        Filters.equal("_id", changedActivityId),
+        Updates.set("lastSignedIn", java.lang.Long.valueOf(cutoff.plusMillis(1).toEpochMilli))
+      ).toFuture())
+      await(repository.deleteInactiveRegistrationIds(Seq(changedActivityId), cutoff)) mustBe 0L
+      await(repository.cleanupInactiveRegistrations(cutoff, deletionLimit = 10, batchSize = 2, dryRun = false)) mustBe 0L
+      count mustBe 2
+    }
+    "terminate when no eligible registrations remain" in new Setup {
+      val cutoff = Instant.now().minus(180, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS)
+      await(repository.cleanupInactiveRegistrations(cutoff, deletionLimit = 10, batchSize = 2, dryRun = false)) mustBe 0L
+      count mustBe 0
     }
   }
 
